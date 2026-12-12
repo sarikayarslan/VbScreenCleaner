@@ -86,16 +86,25 @@ public static class OrphanScanner
         var indexIssues = new List<string>();
         var indexUsage = new List<string>();
         var constAccess = new List<string>();
+        var missingRefs = new List<string>();
         int handlerCount = 0;
 
-        var calls = BuildCallIndex(codeFiles, root, enc);
+        var forms = new Dictionary<string, FormInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
-            ScanFile(file, Path.GetRelativePath(root, file), enc, calls, orphans, indexIssues, indexUsage, constAccess, possible, ref handlerCount);
+        {
+            var info = ParseForm(file, File.ReadAllLines(file, enc));
+            if (!forms.TryAdd(info.VbName, info)) warnings.Add($"Aynı ada sahip iki form: {info.VbName} ({file})");
+        }
+        var calls = BuildCallIndex(codeFiles, root, enc);
+        var refs = BuildRefIndex(codeFiles, root, enc, forms);
+        foreach (var info in forms.Values)
+            ScanFile(info, Path.GetRelativePath(root, info.File), calls,
+                refs.TryGetValue(info.VbName, out var r) ? r : [], orphans, indexIssues, indexUsage, constAccess, missingRefs, possible, ref handlerCount);
 
         var report = new StringBuilder();
         report.AppendLine("VB5 Sahipsiz Olay Prosedürleri Raporu");
         report.AppendLine($"Kaynak: {string.Join("; ", inputs)}");
-        report.AppendLine($"Taranan form dosyası: {files.Count}, çağrı aranan dosya (form/modül/sınıf): {codeFiles.Count}, olay prosedürü: {handlerCount}");
+        report.AppendLine($"Taranan form dosyası: {files.Count}, çağrı/erişim aranan dosya (form/modül/sınıf): {codeFiles.Count}, olay prosedürü: {handlerCount}");
         foreach (var w in warnings) report.AppendLine($"Uyarı: {w}");
         report.AppendLine();
         void Section(string title, List<string> items)
@@ -108,8 +117,9 @@ public static class OrphanScanner
         Section("1. Kontrolü olmayan olay prosedürleri", orphans);
         Section("2. Index uyuşmazlıkları (kontrol dizisi / tekil kontrol)", indexIssues);
         Section("3. Kontrol dizilerinde index kullanımı (Select Case Index, If Index = n, kontrol(Index ± n))", indexUsage);
-        Section("4. Formda olmayan sabit index erişimleri (ör. mnuX(15))", constAccess);
-        Section("5. Kontrol olmayan nesne_Ad prosedürleri (bilinmeyen olay adı, elle kontrol edin)", possible);
+        Section("4. Formda olmayan dizi elemanına sabit index erişimi (ör. mnuX(15), frmA.txtX(15); tüm dosyalar)", constAccess);
+        Section("5. Formda olmayan kontrole/üyeye erişim (ör. frmA.txtYok.Text, Me.txtYok; tüm dosyalar)", missingRefs);
+        Section("6. Kontrol olmayan nesne_Ad prosedürleri (bilinmeyen olay adı, elle kontrol edin)", possible);
         report.AppendLine("Not: Form_/MDIForm_/UserControl_ olayları, WithEvents değişkenleri ve Implements arayüz metotları raporlanmaz.");
         return report.ToString();
     }
@@ -317,6 +327,162 @@ public static class OrphanScanner
         return string.Join(", ", list.Take(5)) + (list.Count > 5 ? $" ... (+{list.Count - 5})" : "");
     }
 
+    record FormInfo(string File, string VbName, Dictionary<string, SortedSet<int>> Controls, int CodeStart,
+        string[] Lines, HashSet<string> Declared);
+
+    // designer: control name -> Index values (empty = not a control array); code: names declared in the form
+    static FormInfo ParseForm(string file, string[] lines)
+    {
+        var controls = new Dictionary<string, SortedSet<int>>(StringComparer.OrdinalIgnoreCase);
+        var stack = new Stack<string>();
+        int propDepth = 0, codeStart = 0;
+        bool started = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var t = lines[i].Trim();
+            if (t.StartsWith("BeginProperty", StringComparison.OrdinalIgnoreCase)) { propDepth++; continue; }
+            if (t.StartsWith("EndProperty", StringComparison.OrdinalIgnoreCase)) { propDepth--; continue; }
+            if (propDepth > 0) continue;
+            var b = Regex.Match(t, @"^Begin\s+(\S+)\s+(\w+)", RegexOptions.IgnoreCase);
+            if (b.Success)
+            {
+                var name = b.Groups[2].Value;
+                if (started && !controls.ContainsKey(name)) controls[name] = [];
+                stack.Push(name);
+                started = true;
+                continue;
+            }
+            if (started && t.Equals("End", StringComparison.OrdinalIgnoreCase))
+            {
+                stack.Pop();
+                if (stack.Count == 0) { codeStart = i + 1; break; }
+                continue;
+            }
+            var ix = Regex.Match(t, @"^Index\s*=\s*(-?\d+)", RegexOptions.IgnoreCase);
+            if (stack.Count > 1 && ix.Success)
+                controls[stack.Peek()].Add(int.Parse(ix.Groups[1].Value));
+        }
+        var vbName = lines.Select(l => Regex.Match(l, @"^Attribute\s+VB_Name\s*=\s*""(\w+)""", RegexOptions.IgnoreCase))
+            .FirstOrDefault(x => x.Success)?.Groups[1].Value ?? Path.GetFileNameWithoutExtension(file);
+
+        var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, text) in Logical(lines, codeStart))
+        {
+            var t = StripStrings(StripComment(text));
+            var proc = Regex.Match(t, @"^\s*(?:(?:Public|Private|Friend|Static)\s+)*(?:Sub|Function|Property\s+(?:Get|Let|Set)|Event)\s+(\w+)", RegexOptions.IgnoreCase);
+            if (proc.Success) { declared.Add(proc.Groups[1].Value); continue; }
+            var decl = Regex.Match(t, @"^\s*(?:(?:Public|Private|Global|Friend)\s+)?Declare\s+(?:Sub|Function)\s+(\w+)", RegexOptions.IgnoreCase);
+            if (decl.Success) { declared.Add(decl.Groups[1].Value); continue; }
+            var list = Regex.Match(t, @"^\s*(?:(?:Public|Private|Global|Friend)\s+)?Const\s+(.+)$", RegexOptions.IgnoreCase);
+            if (!list.Success)
+                list = Regex.Match(t, @"^\s*(?:Public|Private|Dim|Global|Friend|Static)\s+(?:WithEvents\s+)?(?!(?:Sub|Function|Property|Event|Const|Declare|Type|Enum)\b)(.+)$", RegexOptions.IgnoreCase);
+            if (list.Success)
+                foreach (var item in SplitTopLevel(list.Groups[1].Value))
+                {
+                    var n = Regex.Match(item, @"^\s*(\w+)");
+                    if (n.Success) declared.Add(n.Groups[1].Value);
+                }
+        }
+        return new FormInfo(file, vbName, controls, codeStart, lines, declared);
+    }
+
+    static IEnumerable<string> SplitTopLevel(string s)
+    {
+        int depth = 0, start = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')') depth--;
+            else if (s[i] == ',' && depth == 0) { yield return s[start..i]; start = i + 1; }
+        }
+        yield return s[start..];
+    }
+
+    // built-in members of Form / MDIForm / UserControl: frmA.Caption, frmA.Controls(...) are not controls
+    static readonly HashSet<string> FormMembers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Controls", "Font", "ActiveControl", "ActiveForm", "Picture", "Icon", "MouseIcon", "Image", "Point",
+        "TextWidth", "TextHeight", "ScaleX", "ScaleY", "Scale", "Line", "Circle", "PSet", "Print", "Cls", "Move",
+        "Show", "Hide", "Refresh", "SetFocus", "ZOrder", "PopupMenu", "PrintForm", "ValidateControls", "OLEDrag",
+        "PaintPicture", "Arrange", "Caption", "Tag", "Name", "hWnd", "hDC", "Width", "Height", "Left", "Top",
+        "ScaleWidth", "ScaleHeight", "ScaleLeft", "ScaleTop", "ScaleMode", "Visible", "Enabled", "WindowState",
+        "BackColor", "ForeColor", "Count", "Parent", "Extender", "Ambient", "AutoRedraw", "KeyPreview",
+        "MousePointer", "Appearance", "BorderStyle", "ControlBox", "DrawMode", "DrawStyle", "DrawWidth",
+        "FillColor", "FillStyle", "FontBold", "FontItalic", "FontName", "FontSize", "FontStrikethru",
+        "FontUnderline", "FontTransparent", "CurrentX", "CurrentY", "HasDC", "HelpContextID", "LinkMode",
+        "LinkTopic", "MaxButton", "MinButton", "MDIChild", "Moveable", "Palette", "PaletteMode", "RightToLeft",
+        "ShowInTaskbar", "StartUpPosition", "WhatsThisButton", "WhatsThisHelp", "WhatsThisMode", "ClipControls",
+        "OLEDropMode", "Negotiate", "NegotiateMenus", "NegotiateToolbars", "ScrollBars", "AutoShowChildren",
+        "Hyperlink", "Container", "Controls", "PropertyChanged", "CanPropertyChange", "Index", "Object",
+        "LinkExecute", "LinkPoke", "LinkRequest", "LinkSend", "OLEDragDrop", "Item", "UBound", "LBound",
+    };
+
+    // a reference to a form's member from code: frmA.txtX(15).Text = "", Me.mnuX(3), f.cmdOk (f As frmA), With frmA ... .txtAd
+    record ControlRef(string File, string Rel, int Line, string Via, string Control, string? IndexText, string? Prop, bool Assign, bool IsLoad)
+    {
+        public string Where => $"{Rel}:{Line}";
+        public string Text => $"{Via}.{Control}" + (IndexText != null ? $"({IndexText})" : "") + (Prop != null ? $".{Prop}" : "");
+    }
+
+    static readonly Regex RefRx = new(@"(?<![.\w])(\w+)\s*\.\s*(\w+)(?:\s*\(\s*([^()]*?)\s*\))?(?:\s*\.\s*(\w+))?", RegexOptions.IgnoreCase);
+
+    static Dictionary<string, List<ControlRef>> BuildRefIndex(IEnumerable<string> codeFiles, string root, Encoding enc,
+        Dictionary<string, FormInfo> forms)
+    {
+        var refs = new Dictionary<string, List<ControlRef>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in codeFiles)
+        {
+            var lines = File.ReadAllLines(file, enc);
+            int start = Math.Max(Array.FindIndex(lines, l => l.StartsWith("Attribute VB_Name", StringComparison.OrdinalIgnoreCase)), 0);
+            var rel = Path.GetRelativePath(root, file);
+            var own = forms.Values.FirstOrDefault(f => string.Equals(f.File, file, StringComparison.OrdinalIgnoreCase))?.VbName;
+            var code = Logical(lines, start).Select(l => (l.Line, Text: StripStrings(StripComment(l.Text)))).ToList();
+
+            // variables typed as a form: Dim f As frmA / As New frmA / ByVal f As frmA
+            var formVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (_, text) in code)
+                foreach (Match v in Regex.Matches(text, @"\b(\w+)(?:\s*\(\s*\))?\s+As\s+(?:New\s+)?(\w+)", RegexOptions.IgnoreCase))
+                    if (forms.ContainsKey(v.Groups[2].Value)) formVars[v.Groups[1].Value] = forms[v.Groups[2].Value].VbName;
+
+            var withStack = new Stack<string?>();
+            foreach (var (lineNo, text) in code)
+                foreach (var stmt in SplitStatements(text))
+                {
+                    var st = stmt.Trim();
+                    var top = withStack.Count > 0 ? withStack.Peek() : null;
+                    if (top != null) st = Regex.Replace(st, @"(?<![\w)\]""])\.(?=[A-Za-z_])", top + ".");
+                    var w = Regex.Match(st, @"^With\s+(.+)$", RegexOptions.IgnoreCase);
+                    if (w.Success) { withStack.Push(w.Groups[1].Value.Trim()); continue; }
+                    if (Regex.IsMatch(st, @"^End\s+With\b", RegexOptions.IgnoreCase)) { if (withStack.Count > 0) withStack.Pop(); continue; }
+                    if (DeclRx.IsMatch(st)) continue;
+                    foreach (Match m in RefRx.Matches(st))
+                    {
+                        var q = m.Groups[1].Value;
+                        string form, via;
+                        if (forms.TryGetValue(q, out var fi)) { form = fi.VbName; via = q; }
+                        else if (q.Equals("Me", StringComparison.OrdinalIgnoreCase) && own != null) { form = own; via = "Me"; }
+                        else if (formVars.TryGetValue(q, out var fv)) { form = fv; via = $"{q} ({fv})"; }
+                        else continue;
+                        var before = st[..m.Index];
+                        bool isLoad = Regex.IsMatch(before, @"\bLoad\s+$", RegexOptions.IgnoreCase);
+                        bool assign = Regex.IsMatch(before, @"^\s*(?:(?:Set|Let)\s+)?$", RegexOptions.IgnoreCase)
+                            && Regex.IsMatch(st[(m.Index + m.Length)..], @"^\s*=");
+                        var r = new ControlRef(file, rel, lineNo, via, m.Groups[2].Value,
+                            m.Groups[3].Success ? m.Groups[3].Value : null, m.Groups[4].Success ? m.Groups[4].Value : null, assign, isLoad);
+                        if (!refs.TryGetValue(form, out var list)) refs[form] = list = [];
+                        list.Add(r);
+                    }
+                }
+        }
+        return refs;
+    }
+
+    // property assignments that raise an event on the control: txtX(3).Text = "" -> txtX_Change
+    static readonly Dictionary<string, string> TriggerEvents = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Text"] = "Change", ["Value"] = "Click", ["ListIndex"] = "Click",
+    };
+
     static string StripStrings(string s) => Regex.Replace(s, "\"[^\"]*\"", "\"\"");
 
     // "0-9, 12, 15-20"; with lines: "10-49 (s.55)"
@@ -359,45 +525,12 @@ public static class OrphanScanner
         yield return line[start..];
     }
 
-    static void ScanFile(string file, string rel, Encoding enc, Dictionary<string, List<CallSite>> calls, List<string> orphans, List<string> indexIssues,
-        List<string> indexUsage, List<string> constAccess, List<string> possible, ref int handlerCount)
+    static void ScanFile(FormInfo form, string rel, Dictionary<string, List<CallSite>> calls, List<ControlRef> refs,
+        List<string> orphans, List<string> indexIssues, List<string> indexUsage, List<string> constAccess, List<string> missingRefs,
+        List<string> possible, ref int handlerCount)
     {
-        var lines = File.ReadAllLines(file, enc);
-
-        // designer: control name -> Index values (empty = not a control array)
-        var controls = new Dictionary<string, SortedSet<int>>(StringComparer.OrdinalIgnoreCase);
-        var stack = new Stack<string>();
-        int propDepth = 0, codeStart = 0;
-        bool started = false;
-        for (int i = 0; i < lines.Length; i++)
-        {
-            var t = lines[i].Trim();
-            if (t.StartsWith("BeginProperty", StringComparison.OrdinalIgnoreCase)) { propDepth++; continue; }
-            if (t.StartsWith("EndProperty", StringComparison.OrdinalIgnoreCase)) { propDepth--; continue; }
-            if (propDepth > 0) continue;
-            var b = Regex.Match(t, @"^Begin\s+(\S+)\s+(\w+)", RegexOptions.IgnoreCase);
-            if (b.Success)
-            {
-                var name = b.Groups[2].Value;
-                if (started && !controls.ContainsKey(name)) controls[name] = [];
-                stack.Push(name);
-                started = true;
-                continue;
-            }
-            if (started && t.Equals("End", StringComparison.OrdinalIgnoreCase))
-            {
-                stack.Pop();
-                if (stack.Count == 0) { codeStart = i + 1; break; }
-                continue;
-            }
-            var ix = Regex.Match(t, @"^Index\s*=\s*(-?\d+)", RegexOptions.IgnoreCase);
-            if (stack.Count > 1 && ix.Success)
-                controls[stack.Peek()].Add(int.Parse(ix.Groups[1].Value));
-        }
-
-        var logical = Logical(lines, codeStart);
-        var vbName = lines.Select(l => Regex.Match(l, @"^Attribute\s+VB_Name\s*=\s*""(\w+)""", RegexOptions.IgnoreCase))
-            .FirstOrDefault(x => x.Success)?.Groups[1].Value ?? Path.GetFileNameWithoutExtension(file);
+        var (file, vbName, controls, lines) = (form.File, form.VbName, form.Controls, form.Lines);
+        var logical = Logical(lines, form.CodeStart);
 
         // direct calls of a procedure of this form: same file (unqualified / Me. / Form.), other files only Form.proc
         // when the procedure is not Private. Other qualifiers (form instance variables) and CallByName are "possible".
@@ -428,20 +561,63 @@ public static class OrphanScanner
             if (im.Success) implements.Add(im.Groups[1].Value);
         }
 
-        // arrays that get elements at runtime (Load mnuX(i)), and constant accesses like mnuX(15)
+        // elements created at runtime: Load mnuX(5) adds index 5; Load mnuX(i) makes the array dynamic.
+        // Here and in other files (Load frmA.mnuX(5)).
+        const string DynNote = "  (Load ile değişken index'le eleman ekleniyor, yüklenmiş olabilir)";
         var dynamicArrays = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var loaded = new Dictionary<string, SortedSet<int>>(StringComparer.OrdinalIgnoreCase);
+        void AddLoad(string name, string? idxText)
+        {
+            if (!controls.TryGetValue(name, out var idx) || idx.Count == 0) return;
+            if (int.TryParse(idxText, out var n)) { if (!loaded.TryGetValue(name, out var l)) loaded[name] = l = []; l.Add(n); }
+            else dynamicArrays.Add(name);
+        }
         var code = logical.Select(l => (l.Line, Text: StripStrings(StripComment(l.Text)))).ToList();
         foreach (var (_, text) in code)
-            foreach (Match ld in Regex.Matches(text, @"\bLoad\s+(\w+)\s*\(", RegexOptions.IgnoreCase)) dynamicArrays.Add(ld.Groups[1].Value);
+            foreach (Match ld in Regex.Matches(text, @"\bLoad\s+(\w+)\s*\(\s*([^()]*?)\s*\)", RegexOptions.IgnoreCase))
+                AddLoad(ld.Groups[1].Value, ld.Groups[2].Value);
+        foreach (var r in refs.Where(r => r.IsLoad)) AddLoad(r.Control, r.IndexText);
+
+        // controls as they exist at runtime: designer + constant Loads
+        var effective = new Dictionary<string, SortedSet<int>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, idx) in controls)
+            effective[name] = loaded.TryGetValue(name, out var l) ? new SortedSet<int>(idx.Concat(l)) : idx;
+        string Defined(string name) => Ranges(controls[name]) + (loaded.TryGetValue(name, out var l) ? $"; Load ile eklenen: {Ranges(l)}" : "");
+
+        // constant accesses to array elements that do not exist: mnuX(15) here, frmA.txtX(15) anywhere
         foreach (var (lineNo, text) in code)
             foreach (Match a in Regex.Matches(text, @"(?<![.\w])(\w+)\s*\(\s*(-?\d+)\s*\)", RegexOptions.IgnoreCase))
             {
                 var name = a.Groups[1].Value;
-                if (!controls.TryGetValue(name, out var idx) || idx.Count == 0 || idx.Contains(int.Parse(a.Groups[2].Value))) continue;
+                if (!effective.TryGetValue(name, out var idx) || idx.Count == 0 || idx.Contains(int.Parse(a.Groups[2].Value))) continue;
                 if (Regex.IsMatch(text[..a.Index], @"\bLoad\s+$", RegexOptions.IgnoreCase)) continue;
-                constAccess.Add($"{rel}:{lineNo}  {name}({a.Groups[2].Value})  -> formda yok (formdaki index'ler: {Ranges(idx)})"
-                    + (dynamicArrays.Contains(name) ? "  (Load ile çalışma zamanında eleman ekleniyor, yüklenmiş olabilir)" : ""));
+                constAccess.Add($"{rel}:{lineNo}  {name}({a.Groups[2].Value})  -> formda yok (formdaki index'ler: {Defined(name)})"
+                    + (dynamicArrays.Contains(name) ? DynNote : ""));
             }
+
+        // qualified references from any file (frmA.x, Me.x, f.x, With frmA)
+        var triggered = new Dictionary<string, List<(int Index, ControlRef Ref)>>(StringComparer.OrdinalIgnoreCase);   // "txtX_Change"
+        foreach (var r in refs.Where(r => !r.IsLoad))
+        {
+            if (effective.TryGetValue(r.Control, out var idx))
+            {
+                bool isArray = idx.Count > 0;
+                bool constIdx = int.TryParse(r.IndexText, out var n);
+                if (isArray && constIdx && !idx.Contains(n))
+                    constAccess.Add($"{r.Where}  {r.Text}  -> {vbName} formunda {r.Control}({n}) yok (formdaki index'ler: {Defined(r.Control)})"
+                        + (dynamicArrays.Contains(r.Control) ? DynNote : ""));
+                else if (!isArray && r.IndexText != null)
+                    constAccess.Add($"{r.Where}  {r.Text}  -> {vbName}.{r.Control} kontrol dizisi değil, index'le erişiliyor");
+                else if (isArray && constIdx && r.Assign && r.Prop != null && TriggerEvents.TryGetValue(r.Prop, out var ev))
+                {
+                    var key = $"{r.Control}_{ev}";
+                    if (!triggered.TryGetValue(key, out var tl)) triggered[key] = tl = [];
+                    tl.Add((n, r));
+                }
+            }
+            else if (!form.Declared.Contains(r.Control) && !FormMembers.Contains(r.Control) && !r.Control.Contains('_'))
+                missingRefs.Add($"{r.Where}  {r.Text}  -> {vbName} formunda '{r.Control}' adlı kontrol ya da üye yok");
+        }
 
         for (int li = 0; li < logical.Count; li++)
         {
@@ -468,8 +644,11 @@ public static class OrphanScanner
                 bool isArray = indices.Count > 0;
                 if (isArray && hasIndex)
                 {
-                    var usage = AnalyzeIndexUsage(logical, li, obj, controls, dynamicArrays, sure, maybe);
-                    if (usage != null) indexUsage.Add($"{where}  {proc}  (formdaki index'ler: {Ranges(indices)})" + usage);
+                    var usage = AnalyzeIndexUsage(logical, li, obj, effective, dynamicArrays, sure, maybe);
+                    if (usage != null && triggered.TryGetValue(proc, out var trig))
+                        foreach (var (n, r) in trig)
+                            usage += $"\r\n    Kodla tetikleniyor: index {n} ({r.Where}: {r.Text} = ...)";
+                    if (usage != null) indexUsage.Add($"{where}  {proc}  (formdaki index'ler: {Defined(obj)})" + usage);
                 }
                 else if (isArray && !hasIndex)
                     indexIssues.Add($"{where}  {proc}  -> {obj} kontrol dizisi (Index'li), ama prosedürde 'Index As Integer' yok");
